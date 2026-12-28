@@ -23,7 +23,12 @@
 
 import { describe, expect, it, vi } from "vitest";
 import type { Octokit } from "octokit";
-import { updateReleaseBranchRef } from "../src/pr.ts";
+import {
+  closePullRequest,
+  deleteBranchRef,
+  isReleasePRStale,
+  updateReleaseBranchRef,
+} from "../src/pr.ts";
 
 interface UpdateRefCall {
   owner: string;
@@ -90,5 +95,103 @@ describe("updateReleaseBranchRef", () => {
     );
 
     expect(capture.calls[0].force).toBe(true);
+  });
+});
+
+describe("isReleasePRStale", () => {
+  function makeStaleOctokit(
+    parentSha: string,
+    tipSha: string,
+    opts: { throwOn?: "commit" | "ref" } = {},
+  ): Octokit {
+    return {
+      rest: {
+        git: {
+          getCommit: vi.fn(async () => {
+            if (opts.throwOn === "commit") throw new Error("boom");
+            return { data: { parents: [{ sha: parentSha }] } };
+          }),
+          getRef: vi.fn(async () => {
+            if (opts.throwOn === "ref") throw new Error("boom");
+            return { data: { object: { sha: tipSha } } };
+          }),
+        },
+      },
+    } as unknown as Octokit;
+  }
+
+  const pr = {
+    number: 7,
+    html_url: "https://example/7",
+    node_id: "PR_7",
+    head_ref: "release/calver-26.12.28-1",
+    head_sha: "head-sha",
+  };
+
+  it("is false when the release commit's parent is still the branch tip", async () => {
+    const octokit = makeStaleOctokit("tip", "tip");
+    await expect(isReleasePRStale(octokit, "n3ary", "app", pr, "main"))
+      .resolves.toBe(false);
+  });
+
+  it("is true once main has moved past the release commit's parent", async () => {
+    const octokit = makeStaleOctokit("old-merge", "new-tip");
+    await expect(isReleasePRStale(octokit, "n3ary", "app", pr, "main"))
+      .resolves.toBe(true);
+  });
+
+  it("is false when the API errors - an unknown state must never close a PR", async () => {
+    const octokit = makeStaleOctokit("old-merge", "new-tip", { throwOn: "ref" });
+    await expect(isReleasePRStale(octokit, "n3ary", "app", pr, "main"))
+      .resolves.toBe(false);
+  });
+});
+
+describe("closePullRequest", () => {
+  it("comments first, then closes", async () => {
+    const calls: string[] = [];
+    const octokit = {
+      rest: {
+        issues: {
+          createComment: vi.fn(async () => {
+            calls.push("comment");
+            return { data: {} };
+          }),
+        },
+        pulls: {
+          update: vi.fn(async () => {
+            calls.push("close");
+            return { data: {} };
+          }),
+        },
+      },
+    } as unknown as Octokit;
+
+    await closePullRequest(octokit, "n3ary", "app", 7, "why");
+    expect(calls).toEqual(["comment", "close"]);
+  });
+});
+
+describe("deleteBranchRef", () => {
+  it("returns true when the ref is deleted", async () => {
+    const octokit = {
+      rest: { git: { deleteRef: vi.fn(async () => ({ data: {} })) } },
+    } as unknown as Octokit;
+    await expect(deleteBranchRef(octokit, "n3ary", "app", "release/calver-1"))
+      .resolves.toBe(true);
+  });
+
+  it("returns false instead of throwing when the ref is already gone", async () => {
+    const octokit = {
+      rest: {
+        git: {
+          deleteRef: vi.fn(async () => {
+            throw Object.assign(new Error("not found"), { status: 404 });
+          }),
+        },
+      },
+    } as unknown as Octokit;
+    await expect(deleteBranchRef(octokit, "n3ary", "app", "release/calver-1"))
+      .resolves.toBe(false);
   });
 });
