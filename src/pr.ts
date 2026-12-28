@@ -13,6 +13,8 @@ export interface PullRequestResult {
   html_url: string;
   node_id: string;
   head_ref: string;
+  /** Tip of the PR branch. Used to work out whether the PR is still based on `main`. */
+  head_sha: string;
 }
 
 /**
@@ -76,6 +78,7 @@ export async function findOpenReleasePR(
         html_url: pr.html_url,
         node_id: pr.node_id,
         head_ref: pr.head.ref,
+        head_sha: pr.head.sha,
       };
     }
   }
@@ -86,6 +89,101 @@ export async function findOpenReleasePR(
  * Open a pull request. The head is the bot's branch (just created),
  * the base is the default branch (main).
  */
+/**
+ * Is an open release PR still based on the tip of the default branch?
+ *
+ * The bot builds its release commit with exactly one parent: the merge
+ * commit it was triggered by. So "the PR is current" means "that
+ * parent is still the tip of the default branch". Anything else means
+ * `main` has moved on since, and strict branch protection will refuse
+ * to merge the PR until its branch is updated - which for a
+ * `release/calver-*` branch means waiting for the bot.
+ *
+ * On any API error this returns false: an unknown state must never
+ * cause the bot to close a PR. A stuck release PR is recoverable by
+ * hand; a wrongly closed one costs a human a re-run.
+ */
+export async function isReleasePRStale(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  pr: PullRequestResult,
+  defaultBranch: string,
+): Promise<boolean> {
+  try {
+    const [headCommit, branchRef] = await Promise.all([
+      octokit.rest.git.getCommit({
+        owner,
+        repo,
+        commit_sha: pr.head_sha,
+      }),
+      octokit.rest.git.getRef({
+        owner,
+        repo,
+        ref: `heads/${defaultBranch}`,
+      }),
+    ]);
+    const parent = headCommit.data.parents[0]?.sha;
+    const tip = branchRef.data.object.sha;
+    return parent !== tip;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Close a pull request with an explanatory comment.
+ *
+ * Used when the bot supersedes its own stale release PR. The comment
+ * is the audit trail: without it the PR list shows a release PR that
+ * simply vanished, and the next person to look has no idea why.
+ */
+export async function closePullRequest(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  comment: string,
+): Promise<void> {
+  await octokit.rest.issues.createComment({
+    owner,
+    repo,
+    issue_number: prNumber,
+    body: comment,
+  });
+  await octokit.rest.pulls.update({
+    owner,
+    repo,
+    pull_number: prNumber,
+    state: "closed",
+  });
+}
+
+/**
+ * Delete a branch ref. Tolerant of the ref already being gone
+ * (404) and of the branch being protected (422) - in both cases the
+ * caller's goal ("this branch must not linger") is satisfied or the
+ * situation needs a human anyway, and failing the whole release run
+ * over it would be worse.
+ */
+export async function deleteBranchRef(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  branchName: string,
+): Promise<boolean> {
+  try {
+    await octokit.rest.git.deleteRef({
+      owner,
+      repo,
+      ref: `heads/${branchName}`,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function openPullRequest(
   octokit: Octokit,
   owner: string,
@@ -108,6 +206,7 @@ export async function openPullRequest(
     html_url: data.html_url,
     node_id: data.node_id,
     head_ref: data.head.ref,
+    head_sha: data.head.sha,
   };
 }
 

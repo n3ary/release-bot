@@ -39,9 +39,12 @@ import { Octokit } from "octokit";
 import { DateTime } from "luxon";
 import { nextCalVer, nextSemVer, parseCalVer, parseSemVer } from "./bump.ts";
 import {
+  closePullRequest,
   createBranch,
+  deleteBranchRef,
   enableAutoMerge,
   findOpenReleasePR,
+  isReleasePRStale,
   openPullRequest,
   updateReleaseBranchRef,
   type PullRequestResult,
@@ -232,17 +235,62 @@ export async function discoverAndOpenPR(
   env: Env,
   log: (msg: string) => void,
 ): Promise<ReleaseResult> {
-  // 1. Idempotency: if an open release/calver-* PR already exists,
-  //    no-op. Avoids spamming PRs if multiple webhooks fire for the
-  //    same merge, or if the bot is retried after a partial failure.
+  // 1. Idempotency + staleness.
+  //
+  //    An open release/calver-* PR that is still based on the tip of
+  //    the default branch means this is a duplicate webhook or a retry
+  //    after a partial failure: no-op.
+  //
+  //    An open release PR that main has moved past can never merge on
+  //    its own. Strict branch protection requires an up-to-date branch,
+  //    and the bot is the only writer of release/calver-* branches, so
+  //    nothing else will ever refresh it. Worse, this guard used to
+  //    short-circuit every later run, so one stale PR froze releases
+  //    for the whole repo until a human noticed.
+  //
+  //    So supersede it: close it with an explanation, delete the
+  //    branch, and fall through to open a fresh PR from the merge that
+  //    triggered this run.
   const existing = await findOpenReleasePR(octokit, owner, repo);
   if (existing) {
-    log(
-      `Idempotency: open release PR #${existing.number} (${
-        existing.head_ref
-      }) already exists; no-op`,
+    const stale = await isReleasePRStale(
+      octokit,
+      owner,
+      repo,
+      existing,
+      defaultBranch,
     );
-    return { bumped: [], touched: [], skipped: [], pr: existing };
+    if (!stale) {
+      log(
+        `Idempotency: open release PR #${existing.number} (${
+          existing.head_ref
+        }) is still based on ${defaultBranch}; no-op`,
+      );
+      return { bumped: [], touched: [], skipped: [], pr: existing };
+    }
+
+    log(
+      `Release PR #${existing.number} (${existing.head_ref}) is behind ` +
+        `${defaultBranch}; superseding it with a fresh release PR`,
+    );
+    await closePullRequest(
+      octokit,
+      owner,
+      repo,
+      existing.number,
+      supersededComment(defaultBranch),
+    );
+    const deleted = await deleteBranchRef(
+      octokit,
+      owner,
+      repo,
+      existing.head_ref,
+    );
+    log(
+      deleted
+        ? `Deleted stale branch ${existing.head_ref}`
+        : `Could not delete ${existing.head_ref}; continuing with a fresh branch`,
+    );
   }
 
   // 2. Resolve the merge commit's parent (HEAD~1) for the
@@ -599,6 +647,22 @@ export function withSkipMarker(
     at,
   };
   return JSON.stringify(parsed, null, 2) + "\n";
+}
+
+/**
+ * Body of the comment the bot leaves on a release PR it supersedes.
+ * Written for the person who opens the PR list an hour later and
+ * wonders why a release PR was closed without being merged.
+ */
+function supersededComment(defaultBranch: string): string {
+  return [
+    "Superseded by a fresh release PR.",
+    "",
+    `This PR's branch fell behind \`${defaultBranch}\` after it was opened, and branch`,
+    "protection requires an up-to-date branch, so it could never have merged.",
+    "The release bot closes it and opens a new release PR on top of the current",
+    `\`${defaultBranch}\` instead. Nothing was lost: the version bump is recomputed there.`,
+  ].join("\n");
 }
 
 function renderPrBody(
