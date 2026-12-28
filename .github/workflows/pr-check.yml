@@ -1,0 +1,57 @@
+# ----------------------------------------------------------------------------
+# [check] PR validation (on PR)
+#
+# Runs the bot's typecheck and test suite on every pull request. Until this
+# existed, `pnpm test` only ever ran on a developer's machine: the deploy
+# workflow installs and deploys without testing, so a broken suite or a type
+# error could land on main unnoticed - and every push to main deploys the
+# worker.
+#
+# Trigger:     pull_request
+# Permissions: contents: read
+# Owner:       @ciotlosm
+# Run time:    ~1 min
+# ----------------------------------------------------------------------------
+name: '[check] PR validation (on PR)'
+
+on:
+  pull_request:
+    branches: [main]
+
+# Shared PR-check lives in n3ary/actions: ASCII-only + workflow lint.
+# enable-drift-check is false because this repo does not vendor
+# n3ary/standards.
+permissions:
+  contents: read
+
+jobs:
+  pr-check:
+    uses: n3ary/actions/.github/workflows/pr-check.yml@v25
+    with:
+      enable-drift-check: false
+
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.0.9
+        # pnpm version comes from package.json#packageManager (pnpm@11.5.2).
+        # Do NOT pass `version:` here - see deploy.yml for why.
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
