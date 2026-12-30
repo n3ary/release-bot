@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "luxon": "^3.5.0",
-    "octokit": "^4.0.3"
+    "octokit": "^5.0.7"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20240725.0",
